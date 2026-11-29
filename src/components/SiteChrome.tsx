@@ -5,6 +5,7 @@ const NAV = [
   { href: "/", label: "消息" },
   { href: "/watches", label: "关键词" },
   { href: "/sources", label: "来源" },
+  { href: "/logs", label: "日志" },
   { href: "/settings", label: "设置" },
 ];
 

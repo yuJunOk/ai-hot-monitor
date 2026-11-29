@@ -5,6 +5,7 @@ import {
   digestWindowHours,
   windowLabel,
 } from "@/lib/digest-settings";
+import { logError, logInfo, logWarn } from "@/lib/logger";
 import { notifyHit } from "@/lib/notify";
 import { firstMatchingKeyword, searchAll } from "@/lib/sources";
 import { parseUtcSqlite } from "@/lib/time";
@@ -94,6 +95,7 @@ async function processBatch(
   const byKey = new Map(verdicts.map((v) => [v.itemKey, v]));
   let accepted = 0;
   let rejected = 0;
+  const acceptedTitles: string[] = [];
 
   for (const it of unique) {
     const v = byKey.get(dedupeKey(it));
@@ -114,19 +116,25 @@ async function processBatch(
     if (!row) continue;
     if (pass) {
       accepted += 1;
+      if (acceptedTitles.length < 8) acceptedTitles.push(it.title);
       try {
         await notifyHit(row);
         getDb()
           .prepare("UPDATE items SET notified = 1 WHERE id = ?")
           .run(row.id);
-      } catch {
-        /* 通知失败不影响入库 */
+      } catch (e) {
+        logWarn(
+          "notify",
+          "notify_fail",
+          `通知失败：${it.title.slice(0, 80)}`,
+          e instanceof Error ? e.message : String(e),
+        );
       }
     } else {
       rejected += 1;
     }
   }
-  return { accepted, rejected, errors: [] as string[] };
+  return { accepted, rejected, acceptedTitles, errors: [] as string[] };
 }
 
 /** 全部启用关键词一次扫描：源只拉一轮，命中任一关键词即可。 */
@@ -142,6 +150,13 @@ export async function scanKeywordSet(watches: WatchRow[]) {
   }
 
   const keywords = watches.map((w) => w.keyword);
+  logInfo(
+    "scan",
+    "scan_start",
+    `开始扫描 ${keywords.length} 个关键词`,
+    { keywords },
+  );
+
   const times = watches.map(
     (w) => parseUtcSqlite(w.last_scanned_at)?.getTime() ?? 0,
   );
@@ -152,6 +167,10 @@ export async function scanKeywordSet(watches: WatchRow[]) {
       : new Date(Date.now() - 48 * 3600_000);
 
   const { items, errors } = await searchAll(keywords, since);
+  for (const e of errors) {
+    logWarn("source", "source_error", `${e.id}：${e.error}`, e);
+  }
+
   const topic = `任一命中：${keywords.join("、")}`;
   const result = await processBatch(topic, items, watches);
 
@@ -162,6 +181,19 @@ export async function scanKeywordSet(watches: WatchRow[]) {
        WHERE id IN (${ids.map(() => "?").join(",")})`,
     )
     .run(...ids);
+
+  logInfo(
+    "scan",
+    "scan_done",
+    `扫描完成：抓取 ${items.length} · 新增 ${result.accepted} · 过滤 ${result.rejected}`,
+    {
+      fetched: items.length,
+      accepted: result.accepted,
+      rejected: result.rejected,
+      titles: result.acceptedTitles,
+      sourceErrors: errors.length,
+    },
+  );
 
   return {
     keywords,
@@ -198,16 +230,29 @@ export async function writeDigest() {
     created_at: string;
   }[];
 
+  logInfo(
+    "digest",
+    "digest_start",
+    `开始写简报（${windowLabel(hours)} · ${accepted.length} 条候选）`,
+  );
+
   const digest = await makeDigest(accepted, { windowHours: hours });
   getDb()
     .prepare("INSERT INTO digests(scope_id, title, body) VALUES(0,?,?)")
     .run(digest.title, digest.body);
   setSetting("last_digest_at", new Date().toISOString());
+
+  logInfo("digest", "digest_ok", `简报完成：${digest.title}`, {
+    used: accepted.length,
+    window: windowLabel(hours),
+  });
+
   return { used: accepted.length, window: windowLabel(hours), digest };
 }
 
 export async function runDueScans(force = false) {
   if (globalScan.__xianScanning) {
+    logWarn("scan", "scan_skip", "已有扫描在跑，跳过本轮");
     return { skipped: true, reason: "already running" };
   }
   globalScan.__xianScanning = true;
@@ -238,12 +283,15 @@ export async function runDueScans(force = false) {
       try {
         batch = await scanKeywordSet(watches);
       } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        logError("scan", "scan_fail", `扫描失败：${msg}`, msg);
         batch = {
           keywords: watches.map((w) => w.keyword),
-          error: e instanceof Error ? e.message : String(e),
+          error: msg,
         };
       }
     } else if (!watches.length) {
+      logWarn("scan", "scan_empty", "没有启用中的关键词");
       batch = {
         keywords: [],
         accepted: 0,
@@ -259,7 +307,9 @@ export async function runDueScans(force = false) {
       try {
         digest = await writeDigest();
       } catch (e) {
-        digest = { error: e instanceof Error ? e.message : String(e) };
+        const msg = e instanceof Error ? e.message : String(e);
+        logError("digest", "digest_fail", `简报失败：${msg}`, msg);
+        digest = { error: msg };
       }
     }
 

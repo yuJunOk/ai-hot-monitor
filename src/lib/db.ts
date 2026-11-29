@@ -5,6 +5,7 @@ import path from "node:path";
 const globalForDb = globalThis as unknown as {
   __xianDb?: DatabaseSync;
   __xianFeedCol?: boolean;
+  __xianRunLogs?: boolean;
 };
 
 function dbPath() {
@@ -88,6 +89,17 @@ function migrate(db: DatabaseSync) {
       detail TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+    CREATE TABLE IF NOT EXISTS run_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      level TEXT NOT NULL CHECK(level IN ('info','warn','error')),
+      scope TEXT NOT NULL DEFAULT 'system',
+      event TEXT NOT NULL,
+      message TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_run_logs_level ON run_logs(level, created_at DESC);
   `);
   const cols = db.prepare("PRAGMA table_info(custom_feeds)").all() as {
     name: string;
@@ -114,6 +126,24 @@ function ensureFeedColumn(db: DatabaseSync) {
   globalForDb.__xianFeedCol = true;
 }
 
+function ensureRunLogs(db: DatabaseSync) {
+  if (globalForDb.__xianRunLogs) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS run_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      level TEXT NOT NULL CHECK(level IN ('info','warn','error')),
+      scope TEXT NOT NULL DEFAULT 'system',
+      event TEXT NOT NULL,
+      message TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_run_logs_level ON run_logs(level, created_at DESC);
+  `);
+  globalForDb.__xianRunLogs = true;
+}
+
 export function getDb(): DatabaseSync {
   if (!globalForDb.__xianDb) {
     const db = new DatabaseSync(dbPath());
@@ -121,6 +151,7 @@ export function getDb(): DatabaseSync {
     globalForDb.__xianDb = db;
   }
   ensureFeedColumn(globalForDb.__xianDb);
+  ensureRunLogs(globalForDb.__xianDb);
   return globalForDb.__xianDb;
 }
 
